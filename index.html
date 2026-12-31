@@ -801,6 +801,8 @@ async function saveVideoBlobToIDB(file){
 const blobUrlCache = new Map();
 async function resolveVideoSrc(url){
   if(!url) return "";
+  url = String(url).trim().replace(/^['\"]|['\"]$/g, "");
+  if(!url) return "";
   if(url.startsWith("idb:")){
     if(blobUrlCache.has(url)) return blobUrlCache.get(url);
     try {
@@ -1157,7 +1159,11 @@ async function hydrateMediaElements(root){
     const raw = v.dataset.videoSrc || "";
     const resolved = await resolveVideoSrc(raw);
     if(resolved){
-      v.src = resolved;
+      if(v.src !== resolved){
+        v.src = resolved;
+        v.load();
+      }
+      v.preload = "auto";
     }
   }
 }
@@ -1788,9 +1794,22 @@ function filterMovies(genre){
 }
 
 function getSeriesEpisodes(seriesTitle){
-  return episodes
-    .filter(e => e.seriesName && e.seriesName === seriesTitle)
-    .sort((a, b) => (parseInt(a.num, 10) || 0) - (parseInt(b.num, 10) || 0));
+  const fromGlobal = episodes.filter(e => e.seriesName === seriesTitle);
+  const parent = movies.find(m => m.name === seriesTitle && m.type === "serie");
+  const fromServer = parent && Array.isArray(parent.episodes) ? parent.episodes.map((e, i) => ({
+    ...e,
+    id: e.id || `${parent.id || seriesTitle}-${i}`,
+    num: String(e.num || String(i + 1).padStart(2, "0")),
+    title: e.title || `Épisode ${i + 1}`,
+    videoUrl: e.videoUrl || e.video_url || "",
+    seriesName: seriesTitle,
+    price: Math.max(0, Number(e.price) || 0)
+  })) : [];
+  const combined = [...fromGlobal];
+  fromServer.forEach(ep => {
+    if(!combined.some(existing => String(existing.id) === String(ep.id))) combined.push(ep);
+  });
+  return combined.sort((a, b) => (parseInt(a.num, 10) || 0) - (parseInt(b.num, 10) || 0));
 }
 
 function openSeriesPlayer(title){
@@ -1859,7 +1878,11 @@ async function loadEpisodeIntoSeriesPlayer(ep, autoPlay=false){
   if(rawUrl){
     const resolved = await resolveVideoSrc(rawUrl);
     if(resolved){
+      player.pause();
       player.src = resolved;
+      player.preload = "auto";
+      player.load();
+      player.onerror = () => showToast("Lecture impossible : vérifie que la vidéo est au format MP4 H.264 et que le lien Bunny est public.", "warning");
       player.style.display = "block";
       player.onloadedmetadata = () => {
         const scrubber = document.getElementById("playerScrubber");
@@ -2663,34 +2686,48 @@ function deleteShort(i){ shortMovies.splice(i,1); if(activeShortForEpisodes===i)
 function resetCatalogToDefault(){ localStorage.removeItem(STORAGE_KEY); movies=JSON.parse(JSON.stringify(defaultMovies)); shortMovies=[]; episodes=JSON.parse(JSON.stringify(defaultEpisodes)); shortEpisodes=[]; activeShortForEpisodes=null; refreshAllCatalogViews(); }
 
 async function openMovie(name){
-  document.getElementById("movieTitle").textContent = name;
-  const found = movies.find(m=>m.name===name) || { name, type:"film" };
+  const modal = document.getElementById("movieModal");
+  const titleEl = document.getElementById("movieTitle");
+  if (titleEl) titleEl.textContent = name;
+  const found = movies.find(m => String(m.name || "").trim() === String(name || "").trim()) || { name, type:"film" };
   const typeBadge = document.getElementById("movieModalTypeBadge");
-  if(typeBadge) typeBadge.textContent = (found.type || "film").toUpperCase();
+  if (typeBadge) typeBadge.textContent = (found.type || "film").toUpperCase();
   const descEl = document.getElementById("movieModalDesc");
-  if(descEl){
-    if(found && found.description){
-      descEl.textContent = found.description;
-      descEl.style.display = "block";
-    } else {
-      descEl.textContent = "";
-      descEl.style.display = "none";
-    }
+  if (descEl) {
+    descEl.textContent = found.description || "";
+    descEl.style.display = found.description ? "block" : "none";
   }
   recordView(found.type || "film", name);
-  const vWrap = document.getElementById("movieVideoContainer"), vPlayer = document.getElementById("movieVideoPlayer");
-  const resolved = found && found.videoUrl ? await resolveVideoSrc(found.videoUrl) : "";
-  if(resolved){ vPlayer.src = resolved; vWrap.style.display = "block"; }
-  else { vPlayer.pause(); vPlayer.removeAttribute("src"); vWrap.style.display = "none"; }
+
+  const vWrap = document.getElementById("movieVideoContainer");
+  const vPlayer = document.getElementById("movieVideoPlayer");
+  if (vPlayer && vWrap) {
+    vPlayer.pause();
+    vPlayer.removeAttribute("src");
+    vPlayer.load();
+    const rawVideoUrl = found.videoUrl || found.video_url || found.video || "";
+    const resolved = rawVideoUrl ? await resolveVideoSrc(String(rawVideoUrl).trim()) : "";
+    if (resolved) {
+      vPlayer.src = resolved;
+      vPlayer.preload = "metadata";
+      vPlayer.controls = true;
+      vPlayer.playsInline = true;
+      vWrap.style.display = "block";
+      vPlayer.load();
+    } else {
+      vWrap.style.display = "none";
+      showToast("Aucune vidéo n'est associée à ce programme. Vérifie que la vidéo a bien été envoyée à Bunny.", "warning");
+    }
+  }
   renderModalSocial(found);
-  document.getElementById("movieModal").classList.add("show");
+  if (modal) modal.classList.add("show");
 }
 function closeModal(id){ if(id==="movieModal"){ const p=document.getElementById("movieVideoPlayer"); if(p){ p.pause(); p.currentTime = 0; } } document.getElementById(id).classList.remove("show"); }
 
 let seconds=0, timerInterval=null;
 function startWatch(){
   const p = document.getElementById("movieVideoPlayer");
-  if(p && p.getAttribute("src")) p.play().catch(()=>{}); else closeModal("movieModal");
+  if(p && p.getAttribute("src")) p.play().catch(()=>showToast("Lecture impossible : vérifie le format MP4 H.264 et le lien Bunny.", "warning")); else showToast("Aucune vidéo n'est associée à ce programme.", "warning");
   if(!timerInterval) timerInterval = setInterval(()=>{ seconds++; document.getElementById("timer").textContent = [Math.floor(seconds/3600),Math.floor((seconds%3600)/60),seconds%60].map(n=>String(n).padStart(2,"0")).join(":"); },1000);
 }
 
@@ -2731,7 +2768,15 @@ function moviesIaApiUrl(path) {
 }
 
 async function apiUploadFileIfNeeded(inputEl) {
-  if (!inputEl || !inputEl.files || !inputEl.files[0]) {
+  // Le champ .bm-video/.bs-video/.be-video est un champ URL texte.
+  // Le vrai fichier sélectionné se trouve dans le input[type=file] de la même ligne.
+  const row = inputEl && inputEl.closest ? inputEl.closest(".bulk-row") : null;
+  const fileInput = inputEl && inputEl.type === "file"
+    ? inputEl
+    : (row ? row.querySelector('input[type="file"][accept^="video/"]') : null);
+  const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+
+  if (!file) {
     const typedUrl = inputEl && inputEl.value ? inputEl.value.trim() : "";
     if (typedUrl && /^https?:\/\//i.test(typedUrl)) return typedUrl;
     const cached = inputEl && inputEl.dataset ? inputEl.dataset.localVideo || "" : "";
@@ -2739,8 +2784,6 @@ async function apiUploadFileIfNeeded(inputEl) {
     if (cached) throw new Error("Cette vidéo est encore enregistrée uniquement sur cet appareil. Réimportez le fichier pour l'envoyer vers Bunny.");
     return "";
   }
-
-  const file = inputEl.files[0];
   const formData = new FormData();
   formData.append("file", file);
   const response = await fetch(moviesIaApiUrl("/api/upload"), { method: "POST", body: formData });
@@ -2748,6 +2791,7 @@ async function apiUploadFileIfNeeded(inputEl) {
   if (!response.ok || !data.url) {
     throw new Error(data.error || "L'envoi de la vidéo vers Bunny a échoué.");
   }
+  if (inputEl) inputEl.value = data.url;
   return data.url;
 }
 
@@ -2771,15 +2815,27 @@ window.moviesIaSyncCatalog = async function() {
       movies = data.media.map(m => ({
         id: m.id,
         name: m.title,
-        type: m.media_type,
+        type: String(m.media_type || "film").toLowerCase(),
         genre: m.genre || "Action",
         rating: m.rating || "8.5",
         year: m.release_year || 2026,
         description: m.description || "",
         img: m.poster_url || "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=450",
-        videoUrl: m.video_url || "",
-        episodes: Array.isArray(m.episodes) ? m.episodes : []
+        videoUrl: m.video_url || m.videoUrl || "",
+        episodes: Array.isArray(m.episodes) ? m.episodes.map((ep, i) => ({
+          ...ep,
+          id: ep.id || `${m.id || m.title}-${i}`,
+          num: String(ep.num || String(i + 1).padStart(2, "0")),
+          title: ep.title || `Épisode ${i + 1}`,
+          videoUrl: ep.videoUrl || ep.video_url || "",
+          seriesName: m.title,
+          price: Math.max(0, Number(ep.price) || 0)
+        })) : []
       }));
+      // Le lecteur des séries utilise aussi la liste globale des épisodes.
+      const serverSeriesEpisodes = movies.filter(m => m.type === "serie").flatMap(m => m.episodes.map(ep => ({ ...ep, seriesName: m.name })));
+      const localEpisodes = Array.isArray(episodes) ? episodes.filter(ep => !movies.some(m => m.name === ep.seriesName && m.type === "serie")) : [];
+      episodes = [...serverSeriesEpisodes, ...localEpisodes];
     }
     if (Array.isArray(data.shorts) && data.shorts.length && typeof shortMovies !== "undefined") {
       shortMovies = data.shorts.map(item => ({
@@ -2789,8 +2845,14 @@ window.moviesIaSyncCatalog = async function() {
         description: item.description || "",
         year: item.release_year || 2026,
         img: item.poster_url || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=450",
-        videoUrl: item.video_url || "",
-        episodes: Array.isArray(item.episodes) ? item.episodes : []
+        videoUrl: item.video_url || item.videoUrl || "",
+        episodes: Array.isArray(item.episodes) ? item.episodes.map((ep, i) => ({
+          ...ep,
+          id: ep.id || `${item.id || item.title}-${i}`,
+          num: String(ep.num || String(i + 1).padStart(2, "0")),
+          title: ep.title || `Épisode ${i + 1}`,
+          videoUrl: ep.videoUrl || ep.video_url || ""
+        })) : []
       }));
     }
     if (typeof saveCatalog === "function") saveCatalog();
