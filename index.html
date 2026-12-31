@@ -2723,145 +2723,223 @@ syncUI();
 </script>
 
 <script>
+// MOVIES IA — connexion API Render + envoi réel des vidéos vers Bunny Storage
 window.MOVIES_IA_API_BASE = "https://movies-ia.onrender.com";
 
+function moviesIaApiUrl(path) {
+  return window.MOVIES_IA_API_BASE.replace(/\/$/, "") + path;
+}
+
 async function apiUploadFileIfNeeded(inputEl) {
-  if (!inputEl || !inputEl.files || !inputEl.files[0]) return null;
+  if (!inputEl || !inputEl.files || !inputEl.files[0]) {
+    const typedUrl = inputEl && inputEl.value ? inputEl.value.trim() : "";
+    if (typedUrl && /^https?:\/\//i.test(typedUrl)) return typedUrl;
+    const cached = inputEl && inputEl.dataset ? inputEl.dataset.localVideo || "" : "";
+    if (cached && /^https?:\/\//i.test(cached)) return cached;
+    if (cached) throw new Error("Cette vidéo est encore enregistrée uniquement sur cet appareil. Réimportez le fichier pour l'envoyer vers Bunny.");
+    return "";
+  }
+
+  const file = inputEl.files[0];
   const formData = new FormData();
-  formData.append("file", inputEl.files[0]);
-  const res = await fetch(window.MOVIES_IA_API_BASE + "/api/upload", {
+  formData.append("file", file);
+  const response = await fetch(moviesIaApiUrl("/api/upload"), { method: "POST", body: formData });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.url) {
+    throw new Error(data.error || "L'envoi de la vidéo vers Bunny a échoué.");
+  }
+  return data.url;
+}
+
+async function moviesIaPost(path, payload) {
+  const response = await fetch(moviesIaApiUrl(path), {
     method: "POST",
-    body: formData
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
   });
-  if (!res.ok) throw new Error("Échec de l'upload");
-  const data = await res.json();
-  return data.url || null;
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "Le serveur n'a pas accepté la publication.");
+  return data;
 }
 
 window.moviesIaSyncCatalog = async function() {
   try {
-    const r = await fetch(window.MOVIES_IA_API_BASE + "/api/catalog");
-    if (!r.ok) return;
-    const data = await r.json();
-    if (Array.isArray(data.media) && typeof movies !== "undefined") {
-      if (data.media.length) {
-        movies = data.media.map(m => ({
-          id: m.id,
-          name: m.title,
-          type: m.media_type,
-          genre: m.genre || "Action",
-          rating: m.rating || "8.5",
-          year: m.release_year || 2026,
-          description: m.description || "",
-          img: m.poster_url || "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=450",
-          videoUrl: m.video_url || "",
-          episodes: Array.isArray(m.episodes) ? m.episodes : []
-        }));
-      }
+    const response = await fetch(moviesIaApiUrl("/api/catalog"));
+    if (!response.ok) return;
+    const data = await response.json();
+    if (Array.isArray(data.media) && data.media.length && typeof movies !== "undefined") {
+      movies = data.media.map(m => ({
+        id: m.id,
+        name: m.title,
+        type: m.media_type,
+        genre: m.genre || "Action",
+        rating: m.rating || "8.5",
+        year: m.release_year || 2026,
+        description: m.description || "",
+        img: m.poster_url || "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=450",
+        videoUrl: m.video_url || "",
+        episodes: Array.isArray(m.episodes) ? m.episodes : []
+      }));
     }
-    if (Array.isArray(data.shorts) && typeof shortMovies !== "undefined") {
-      if (data.shorts.length) {
-        shortMovies = data.shorts.map(s => ({
-          id: s.id,
-          name: s.title,
-          type: "short",
-          description: s.description || "",
-          year: s.release_year || 2026,
-          img: s.poster_url || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=450",
-          videoUrl: s.video_url || "",
-          episodes: Array.isArray(s.episodes) ? s.episodes : []
-        }));
-      }
+    if (Array.isArray(data.shorts) && data.shorts.length && typeof shortMovies !== "undefined") {
+      shortMovies = data.shorts.map(item => ({
+        id: item.id,
+        name: item.title,
+        type: "short",
+        description: item.description || "",
+        year: item.release_year || 2026,
+        img: item.poster_url || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=450",
+        videoUrl: item.video_url || "",
+        episodes: Array.isArray(item.episodes) ? item.episodes : []
+      }));
     }
     if (typeof saveCatalog === "function") saveCatalog();
     if (typeof refreshAllCatalogViews === "function") refreshAllCatalogViews();
-  } catch (_) {}
-};
-
-// Surcharge des fonctions Publier / Supprimer pour synchroniser avec le backend s'il est en ligne
-const _origDeleteMovie = typeof deleteMovie === "function" ? deleteMovie : null;
-window.deleteMovie = async function(i) {
-  const item = movies[i];
-  if (item && item.id) {
-    try {
-      await fetch(window.MOVIES_IA_API_BASE + "/api/media/" + encodeURIComponent(item.id), { method: "DELETE" });
-    } catch (_) {}
+  } catch (error) {
+    console.error("Synchronisation MOVIES IA:", error);
   }
-  if (_origDeleteMovie) _origDeleteMovie(i);
 };
 
-const _origDeleteShort = typeof deleteShort === "function" ? deleteShort : null;
-window.deleteShort = async function(i) {
-  const item = shortMovies[i];
-  if (item && item.id) {
-    try {
-      await fetch(window.MOVIES_IA_API_BASE + "/api/shorts/" + encodeURIComponent(item.id), { method: "DELETE" });
-    } catch (_) {}
+// Import : le fichier reste sélectionné dans le formulaire et sera envoyé à Bunny
+// au moment où l'administrateur clique sur PUBLIER.
+window.handleVideoFileImport = async function(input, rowPrefix) {
+  const file = input && input.files ? input.files[0] : null;
+  if (!file) return;
+  const row = input.closest(".bulk-row");
+  const status = row ? row.querySelector(`.${rowPrefix}-video-status`) : null;
+  const target = row ? row.querySelector(`.${rowPrefix}-video`) : null;
+  if (target) {
+    delete target.dataset.localVideo;
+    target.value = "";
   }
-  if (_origDeleteShort) _origDeleteShort(i);
+  if (status) status.textContent = `✓ ${file.name} — prêt pour Bunny à la publication`;
 };
 
-const _origPublishBulkMedia = typeof publishAllBulkMedia === "function" ? publishAllBulkMedia : null;
+// Publication films / séries / animes : upload Bunny d'abord, catalogue ensuite.
+const moviesIaOriginalPublishMedia = window.publishAllBulkMedia;
 window.publishAllBulkMedia = async function() {
   const rows = [...document.querySelectorAll("#bulkMediaRows .bulk-row")];
-  for (const row of rows) {
-    const name = row.querySelector(".bm-name")?.value.trim();
-    if (!name) continue;
-    const vidInput = row.querySelector(".bm-video");
-    const imgInput = row.querySelector(".bm-img");
-    const payload = {
-      title: name,
-      description: (row.querySelector(".bm-desc")?.value || "").trim(),
-      media_type: row.querySelector(".bm-type")?.value || "film",
-      genre: row.querySelector(".bm-genre")?.value || "Action",
-      rating: row.querySelector(".bm-rating")?.value.trim() || "8.0",
-      release_year: Number(row.querySelector(".bm-year")?.value) || 2026,
-      poster_url: imgInput?.dataset.localImg || imgInput?.value.trim() || "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=450",
-      video_url: vidInput?.dataset.localVideo || vidInput?.value.trim() || ""
-    };
-    try {
-      const res = await fetch(window.MOVIES_IA_API_BASE + "/api/media", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      if (res.ok) {
-        const saved = await res.json();
-        if (saved && saved.id) row.dataset.apiId = String(saved.id);
+  const pending = rows.filter(row => row.querySelector(".bm-name")?.value.trim());
+  if (!pending.length) return showToast("Remplissez au moins un titre.", "warning");
+  try {
+    for (const row of pending) {
+      const name = row.querySelector(".bm-name").value.trim();
+      const videoInput = row.querySelector(".bm-video");
+      const imageInput = row.querySelector(".bm-img");
+      const videoUrl = await apiUploadFileIfNeeded(videoInput);
+      if (videoInput) {
+        if (videoUrl) videoInput.dataset.localVideo = videoUrl;
+        else delete videoInput.dataset.localVideo;
       }
-    } catch (_) {}
+      const mediaType = row.querySelector(".bm-type")?.value || "film";
+      const episodes = [];
+      if (mediaType === "serie" || mediaType === "anime") {
+        episodes.push({
+          num: "01",
+          title: row.querySelector(".bm-ep1-title")?.value.trim() || name,
+          duration: row.querySelector(".bm-ep1-dur")?.value.trim() || "",
+          price: 0,
+          videoUrl
+        });
+      }
+      await moviesIaPost("/api/media", {
+        title: name,
+        description: row.querySelector(".bm-desc")?.value.trim() || "",
+        media_type: mediaType,
+        genre: row.querySelector(".bm-genre")?.value || "Action",
+        rating: row.querySelector(".bm-rating")?.value.trim() || "8.0",
+        release_year: Number(row.querySelector(".bm-year")?.value) || 2026,
+        poster_url: imageInput?.dataset.localImg || imageInput?.value.trim() || "https://images.unsplash.com/photo-1489599849927-2ee91cede3ba?w=450",
+        video_url: videoUrl,
+        episodes
+      });
+    }
+    if (typeof moviesIaOriginalPublishMedia === "function") moviesIaOriginalPublishMedia();
+    await window.moviesIaSyncCatalog();
+    showToast("✓ Programmes envoyés au serveur et vidéos transférées vers Bunny.", "success");
+  } catch (error) {
+    console.error(error);
+    showToast(error.message || "Erreur pendant la publication. Vérifiez la connexion au serveur.", "error");
   }
-  if (_origPublishBulkMedia) _origPublishBulkMedia();
-  setTimeout(() => window.moviesIaSyncCatalog(), 300);
 };
 
-const _origPublishBulkShorts = typeof publishAllBulkShorts === "function" ? publishAllBulkShorts : null;
+// Publication Shorts : même procédure d'envoi vers Bunny.
+const moviesIaOriginalPublishShorts = window.publishAllBulkShorts;
 window.publishAllBulkShorts = async function() {
   const rows = [...document.querySelectorAll("#bulkShortRows .bulk-row")];
-  for (const row of rows) {
-    const name = row.querySelector(".bs-name")?.value.trim();
-    if (!name) continue;
-    const vidInput = row.querySelector(".bs-video");
-    const imgInput = row.querySelector(".bs-img");
-    const payload = {
-      title: name,
-      description: (row.querySelector(".bs-desc")?.value || "").trim(),
-      release_year: Number(row.querySelector(".bs-year")?.value) || 2026,
-      poster_url: imgInput?.dataset.localImg || imgInput?.value.trim() || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=450",
-      video_url: vidInput?.dataset.localVideo || vidInput?.value.trim() || ""
-    };
-    try {
-      await fetch(window.MOVIES_IA_API_BASE + "/api/shorts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
+  const pending = rows.filter(row => row.querySelector(".bs-name")?.value.trim());
+  if (!pending.length) return showToast("Remplissez au moins un titre de Short.", "warning");
+  try {
+    for (const row of pending) {
+      const name = row.querySelector(".bs-name").value.trim();
+      const videoInput = row.querySelector(".bs-video");
+      const imageInput = row.querySelector(".bs-img");
+      const videoUrl = await apiUploadFileIfNeeded(videoInput);
+      if (videoInput) {
+        if (videoUrl) videoInput.dataset.localVideo = videoUrl;
+        else delete videoInput.dataset.localVideo;
+      }
+      await moviesIaPost("/api/shorts", {
+        title: name,
+        description: row.querySelector(".bs-desc")?.value.trim() || "",
+        release_year: Number(row.querySelector(".bs-year")?.value) || 2026,
+        poster_url: imageInput?.dataset.localImg || imageInput?.value.trim() || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=450",
+        video_url: videoUrl
       });
-    } catch (_) {}
+    }
+    if (typeof moviesIaOriginalPublishShorts === "function") moviesIaOriginalPublishShorts();
+    await window.moviesIaSyncCatalog();
+    showToast("✓ Shorts envoyés au serveur et vidéos transférées vers Bunny.", "success");
+  } catch (error) {
+    console.error(error);
+    showToast(error.message || "Erreur pendant la publication des Shorts.", "error");
   }
-  if (_origPublishBulkShorts) _origPublishBulkShorts();
-  setTimeout(() => window.moviesIaSyncCatalog(), 300);
 };
 
+// Les épisodes importés sont eux aussi envoyés à Bunny avant leur ajout au catalogue local.
+const moviesIaOriginalPublishEpisodes = window.publishAllBulkEpisodes;
+window.publishAllBulkEpisodes = async function() {
+  const rows = [...document.querySelectorAll("#bulkEpisodeRows .bulk-row")];
+  const pending = rows.filter(row => row.querySelector(".be-title")?.value.trim());
+  if (!pending.length) return showToast("Ajoutez au moins un titre d'épisode.", "warning");
+  try {
+    const target = document.getElementById("adminEpTarget")?.value || "series";
+    let parent = null;
+    if (target === "series") {
+      const parentName = document.getElementById("adminEpSeriesName")?.value || "";
+      parent = movies.find(item => item.type === "serie" && item.name === parentName);
+    } else if (target === "anime") {
+      const parentName = document.getElementById("adminEpAnimeName")?.value || "";
+      parent = movies.find(item => item.type === "anime" && item.name === parentName);
+    }
+    for (const row of pending) {
+      const videoInput = row.querySelector(".be-video");
+      const videoUrl = await apiUploadFileIfNeeded(videoInput);
+      if (videoInput) {
+        if (videoUrl) videoInput.dataset.localVideo = videoUrl;
+        else delete videoInput.dataset.localVideo;
+      }
+      if (target !== "short") {
+        if (!parent || !parent.id) throw new Error("Cette série ou cet anime n'est pas encore enregistré sur le serveur. Republiez d'abord le programme.");
+        await moviesIaPost(`/api/media/${encodeURIComponent(parent.id)}/episodes`, {
+          num: row.querySelector(".be-num")?.value.trim() || "01",
+          title: row.querySelector(".be-title")?.value.trim() || "Épisode",
+          duration: row.querySelector(".be-dur")?.value.trim() || "01:45",
+          price: Math.max(0, Number(row.querySelector(".be-price")?.value) || 0),
+          videoUrl
+        });
+      }
+    }
+    if (typeof moviesIaOriginalPublishEpisodes === "function") moviesIaOriginalPublishEpisodes();
+    if (target !== "short") await window.moviesIaSyncCatalog();
+    showToast(target === "short" ? "Vidéos des épisodes envoyées à Bunny. La sauvegarde en ligne des épisodes de Shorts nécessite une mise à jour du serveur." : "✓ Épisodes et vidéos enregistrés sur le serveur et Bunny.", target === "short" ? "info" : "success");
+  } catch (error) {
+    console.error(error);
+    showToast(error.message || "Erreur pendant l'envoi des vidéos d'épisodes.", "error");
+  }
+};
+
+// Synchronisation au chargement de la page.
 document.addEventListener("DOMContentLoaded", () => {
   window.moviesIaSyncCatalog();
 });
