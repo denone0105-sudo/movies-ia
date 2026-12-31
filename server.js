@@ -4,6 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const multer = require("multer");
+const { S3Client, PutObjectCommand } = require("@aws-sdk/client-s3");
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -18,6 +19,29 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 app.use(cors());
 app.use(express.json({ limit: "25mb" }));
 app.use("/uploads", express.static(UPLOAD_DIR));
+
+const BUNNY_STORAGE_ZONE = process.env.BUNNY_STORAGE_ZONE;
+const BUNNY_CDN_BASE_URL = (process.env.BUNNY_CDN_BASE_URL || "").replace(/\/+$/, "");
+
+const bunnyConfigured = Boolean(
+  BUNNY_STORAGE_ZONE &&
+  process.env.BUNNY_S3_ACCESS_KEY &&
+  process.env.BUNNY_S3_SECRET_KEY &&
+  process.env.BUNNY_S3_ENDPOINT &&
+  BUNNY_CDN_BASE_URL
+);
+
+const bunnyS3 = bunnyConfigured
+  ? new S3Client({
+      region: process.env.BUNNY_S3_REGION || "jh",
+      endpoint: process.env.BUNNY_S3_ENDPOINT,
+      forcePathStyle: true,
+      credentials: {
+        accessKeyId: process.env.BUNNY_S3_ACCESS_KEY,
+        secretAccessKey: process.env.BUNNY_S3_SECRET_KEY
+      }
+    })
+  : null;
 
 function readJsonSafe(filePath, fallback) {
   if (!fs.existsSync(filePath)) return fallback;
@@ -38,7 +62,12 @@ function writeJsonAtomic(filePath, data) {
 }
 
 function readCatalog() {
-  const data = readJsonSafe(DATA_FILE, { media: [], shorts: [], episodes: [] });
+  const data = readJsonSafe(DATA_FILE, {
+    media: [],
+    shorts: [],
+    episodes: []
+  });
+
   return {
     media: Array.isArray(data.media) ? data.media : [],
     shorts: Array.isArray(data.shorts) ? data.shorts : [],
@@ -56,7 +85,9 @@ function writeCatalog(data) {
 
 function readPayments() {
   const data = readJsonSafe(PAYMENTS_FILE, { payments: {} });
-  return data.payments && typeof data.payments === "object" ? data.payments : {};
+  return data.payments && typeof data.payments === "object"
+    ? data.payments
+    : {};
 }
 
 function writePayments(payments) {
@@ -87,27 +118,76 @@ const upload = multer({
 });
 
 app.get("/api/health", (req, res) => {
-  res.json({ ok: true, service: "movies-ia-backend" });
+  res.json({
+    ok: true,
+    service: "movies-ia-backend",
+    bunnyConfigured
+  });
 });
 
-// Lire tout le catalogue (compatible avec index.html.html)
 app.get("/api/catalog", (req, res) => {
   res.json(readCatalog());
 });
 
-// Upload d'un fichier vidéo ou affiche
-app.post("/api/upload", upload.single("file"), (req, res) => {
-  if (!req.file) return res.status(400).json({ error: "Aucun fichier reçu" });
-  const baseUrl = `${req.protocol}://${req.get("host")}`;
-  res.json({ url: `${baseUrl}/uploads/${req.file.filename}` });
+// Envoi des vidéos et affiches vers Bunny
+app.post("/api/upload", upload.single("file"), async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: "Aucun fichier reçu" });
+  }
+
+  if (!bunnyConfigured || !bunnyS3) {
+    try {
+      await fs.promises.unlink(req.file.path);
+    } catch (_) {}
+
+    return res.status(503).json({
+      error: "Le stockage Bunny n'est pas encore configuré."
+    });
+  }
+
+  const objectKey = `uploads/${req.file.filename}`;
+
+  try {
+    const fileStream = fs.createReadStream(req.file.path);
+    const fileStats = await fs.promises.stat(req.file.path);
+
+    await bunnyS3.send(new PutObjectCommand({
+      Bucket: BUNNY_STORAGE_ZONE,
+      Key: objectKey,
+      Body: fileStream,
+      ContentLength: fileStats.size,
+      ContentType: req.file.mimetype || "application/octet-stream"
+    }));
+
+    await fs.promises.unlink(req.file.path);
+
+    res.status(201).json({
+      url: `${BUNNY_CDN_BASE_URL}/${objectKey}`,
+      storage: "bunny"
+    });
+  } catch (err) {
+    console.error("Erreur envoi Bunny:", err);
+
+    try {
+      await fs.promises.unlink(req.file.path);
+    } catch (_) {}
+
+    res.status(502).json({
+      error: "Impossible d'envoyer le fichier vers Bunny Storage."
+    });
+  }
 });
 
-// Publier un programme (film, serie, anime)
+// Publier un film, une série ou un anime
 app.post("/api/media", (req, res) => {
   const title = String(req.body.title || "").trim();
-  if (!title) return res.status(400).json({ error: "Le titre est obligatoire" });
+
+  if (!title) {
+    return res.status(400).json({ error: "Le titre est obligatoire" });
+  }
 
   const data = readCatalog();
+
   const item = {
     id: generateId(),
     title,
@@ -120,19 +200,30 @@ app.post("/api/media", (req, res) => {
     video_url: String(req.body.video_url || ""),
     episodes: Array.isArray(req.body.episodes) ? req.body.episodes : []
   };
+
   data.media.unshift(item);
   writeCatalog(data);
+
   res.status(201).json(item);
 });
 
-// Ajouter un épisode à un programme (série IA ou anime)
+// Ajouter un épisode
 app.post("/api/media/:id/episodes", (req, res) => {
   const data = readCatalog();
   const id = Number(req.params.id);
-  const mediaItem = data.media.find((m) => Number(m.id) === id);
-  if (!mediaItem) return res.status(404).json({ error: "Programme introuvable" });
 
-  if (!Array.isArray(mediaItem.episodes)) mediaItem.episodes = [];
+  const mediaItem = data.media.find(
+    (m) => Number(m.id) === id
+  );
+
+  if (!mediaItem) {
+    return res.status(404).json({ error: "Programme introuvable" });
+  }
+
+  if (!Array.isArray(mediaItem.episodes)) {
+    mediaItem.episodes = [];
+  }
+
   const ep = {
     id: generateId(),
     num: String(req.body.num || "01"),
@@ -141,8 +232,13 @@ app.post("/api/media/:id/episodes", (req, res) => {
     price: Math.max(0, Number(req.body.price) || 0),
     videoUrl: String(req.body.videoUrl || req.body.video_url || "")
   };
+
   mediaItem.episodes.push(ep);
-  mediaItem.episodes.sort((a, b) => (parseInt(a.num, 10) || 0) - (parseInt(b.num, 10) || 0));
+
+  mediaItem.episodes.sort((a, b) =>
+    (parseInt(a.num, 10) || 0) - (parseInt(b.num, 10) || 0)
+  );
+
   writeCatalog(data);
   res.status(201).json(ep);
 });
@@ -152,7 +248,11 @@ app.delete("/api/media/:id", (req, res) => {
   const data = readCatalog();
   const id = Number(req.params.id);
   const before = data.media.length;
-  data.media = data.media.filter((m) => Number(m.id) !== id);
+
+  data.media = data.media.filter(
+    (m) => Number(m.id) !== id
+  );
+
   writeCatalog(data);
   res.json({ ok: true, deleted: before - data.media.length });
 });
@@ -160,9 +260,13 @@ app.delete("/api/media/:id", (req, res) => {
 // Publier un Short
 app.post("/api/shorts", (req, res) => {
   const title = String(req.body.title || "").trim();
-  if (!title) return res.status(400).json({ error: "Le titre est obligatoire" });
+
+  if (!title) {
+    return res.status(400).json({ error: "Le titre est obligatoire" });
+  }
 
   const data = readCatalog();
+
   const item = {
     id: generateId(),
     title,
@@ -172,6 +276,7 @@ app.post("/api/shorts", (req, res) => {
     video_url: String(req.body.video_url || ""),
     episodes: Array.isArray(req.body.episodes) ? req.body.episodes : []
   };
+
   data.shorts.unshift(item);
   writeCatalog(data);
   res.status(201).json(item);
@@ -182,18 +287,26 @@ app.delete("/api/shorts/:id", (req, res) => {
   const data = readCatalog();
   const id = Number(req.params.id);
   const before = data.shorts.length;
-  data.shorts = data.shorts.filter((s) => Number(s.id) !== id);
+
+  data.shorts = data.shorts.filter(
+    (s) => Number(s.id) !== id
+  );
+
   writeCatalog(data);
   res.json({ ok: true, deleted: before - data.shorts.length });
 });
 
-// Initialiser un paiement (compatible avec le payload complet d'index.html.html)
+// Initialiser un paiement
 app.post("/api/payments/init", (req, res) => {
   const amount = Number(req.body.amount) || 0;
-  if (amount <= 0) return res.status(400).json({ error: "Montant invalide" });
+
+  if (amount <= 0) {
+    return res.status(400).json({ error: "Montant invalide" });
+  }
 
   const reference = String(req.body.reference || `MIA-${Date.now()}`);
   const payments = readPayments();
+
   payments[reference] = {
     reference,
     kind: req.body.kind || "coins",
@@ -210,6 +323,7 @@ app.post("/api/payments/init", (req, res) => {
     status: "pending",
     createdAt: new Date().toISOString()
   };
+
   writePayments(payments);
 
   res.status(201).json({
@@ -219,31 +333,48 @@ app.post("/api/payments/init", (req, res) => {
   });
 });
 
-// Vérifier le statut d'un paiement (polling du front)
+// Vérifier le statut d'un paiement
 app.get("/api/payments/status/:reference", (req, res) => {
   const ref = req.params.reference;
   const payments = readPayments();
   const tx = payments[ref];
-  if (!tx) return res.status(404).json({ error: "Transaction introuvable" });
-  res.json({ reference: tx.reference, status: tx.status });
+
+  if (!tx) {
+    return res.status(404).json({ error: "Transaction introuvable" });
+  }
+
+  res.json({
+    reference: tx.reference,
+    status: tx.status
+  });
 });
 
-// Webhook / confirmation opérateur
+// Confirmation opérateur par webhook
 app.post("/api/payments/webhook", (req, res) => {
   const secret = process.env.WEBHOOK_SECRET;
+
   if (secret && req.headers["x-webhook-secret"] !== secret) {
     return res.status(401).json({ error: "Signature invalide" });
   }
+
   const reference = String(req.body.reference || "");
   const status = String(req.body.status || "").toLowerCase();
+
   if (!reference || !["paid", "failed", "cancelled"].includes(status)) {
     return res.status(400).json({ error: "Paramètres webhook invalides" });
   }
+
   const payments = readPayments();
-  if (!payments[reference]) return res.status(404).json({ error: "Transaction introuvable" });
+
+  if (!payments[reference]) {
+    return res.status(404).json({ error: "Transaction introuvable" });
+  }
+
   payments[reference].status = status;
   payments[reference].updatedAt = new Date().toISOString();
+
   writePayments(payments);
+
   res.json({ ok: true, reference, status });
 });
 
