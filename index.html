@@ -2731,7 +2731,16 @@ function moviesIaApiUrl(path) {
 }
 
 async function apiUploadFileIfNeeded(inputEl) {
-  if (!inputEl || !inputEl.files || !inputEl.files[0]) {
+  // Le champ .bm-video/.bs-video/.be-video est un champ texte URL.
+  // Le vrai fichier choisi sur l'ordinateur se trouve dans le champ file
+  // du même bloc ADMIN. On doit envoyer CE fichier à Render puis Bunny.
+  const row = inputEl && inputEl.closest ? inputEl.closest(".bulk-row") : null;
+  const fileInput = (inputEl && inputEl.type === "file")
+    ? inputEl
+    : (row ? row.querySelector('input[type="file"][accept*="video"]') : null);
+  const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+
+  if (!file) {
     const typedUrl = inputEl && inputEl.value ? inputEl.value.trim() : "";
     if (typedUrl && /^https?:\/\//i.test(typedUrl)) return typedUrl;
     const cached = inputEl && inputEl.dataset ? inputEl.dataset.localVideo || "" : "";
@@ -2740,14 +2749,28 @@ async function apiUploadFileIfNeeded(inputEl) {
     return "";
   }
 
-  const file = inputEl.files[0];
+  const status = row ? row.querySelector(".bm-video-status, .bs-video-status, .be-video-status") : null;
+  if (status) status.textContent = `⏳ Envoi de ${file.name} vers Bunny...`;
   const formData = new FormData();
-  formData.append("file", file);
-  const response = await fetch(moviesIaApiUrl("/api/upload"), { method: "POST", body: formData });
+  formData.append("file", file, file.name);
+
+  let response;
+  try {
+    response = await fetch(moviesIaApiUrl("/api/upload"), {
+      method: "POST",
+      body: formData
+    });
+  } catch (networkError) {
+    if (status) status.textContent = "❌ Échec de connexion au serveur";
+    throw new Error("Impossible de joindre le serveur d'envoi. Vérifiez votre connexion puis réessayez.");
+  }
+
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.url) {
-    throw new Error(data.error || "L'envoi de la vidéo vers Bunny a échoué.");
+    if (status) status.textContent = "❌ Échec du transfert vers Bunny";
+    throw new Error(data.error || `Échec de l'envoi vers Bunny (HTTP ${response.status}).`);
   }
+  if (status) status.textContent = `✓ ${file.name} — vidéo envoyée dans Bunny`;
   return data.url;
 }
 
@@ -2812,7 +2835,7 @@ window.handleVideoFileImport = async function(input, rowPrefix) {
     delete target.dataset.localVideo;
     target.value = "";
   }
-  if (status) status.textContent = `✓ ${file.name} — prêt pour Bunny à la publication`;
+  if (status) status.textContent = `✓ ${file.name} — prêt à être envoyé à Bunny lors de la publication`;
 };
 
 // Publication films / séries / animes : upload Bunny d'abord, catalogue ensuite.
