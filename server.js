@@ -3,6 +3,9 @@ const cors = require("cors");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const { Pool } = require("pg");
 const multer = require("multer");
 const { S3Client, PutObjectCommand } = require("@aws-sdk/client-s3");
 
@@ -17,8 +20,134 @@ const UPLOAD_DIR = path.join(__dirname, "uploads");
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.use(cors());
-app.use(express.json({ limit: "25mb" }));
+app.use(express.json({
+  limit: "25mb",
+  verify: (req, res, buffer) => {
+    // Keep the exact request bytes for Moneroo webhook signature verification.
+    req.rawBody = Buffer.from(buffer);
+  }
+}));
 app.use("/uploads", express.static(UPLOAD_DIR));
+
+// PostgreSQL : comptes membres et soldes initiaux.
+const pool = process.env.DATABASE_URL
+  ? new Pool({ connectionString: process.env.DATABASE_URL })
+  : null;
+const JWT_SECRET = process.env.JWT_SECRET || "";
+let databaseReady = false;
+
+async function initializeDatabase() {
+  if (!pool) {
+    console.warn("DATABASE_URL absent : authentification désactivée.");
+    return;
+  }
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS members (
+      id BIGSERIAL PRIMARY KEY,
+      name VARCHAR(100) NOT NULL,
+      email VARCHAR(254) NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      coins INTEGER NOT NULL DEFAULT 250 CHECK (coins >= 0),
+      plan VARCHAR(30) NOT NULL DEFAULT 'Discovery',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS member_transactions (
+      id BIGSERIAL PRIMARY KEY,
+      member_id BIGINT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+      description TEXT NOT NULL,
+      amount INTEGER NOT NULL,
+      status VARCHAR(30) NOT NULL DEFAULT 'Validé',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  databaseReady = true;
+  console.log("PostgreSQL : tables membres prêtes.");
+}
+
+function publicMember(row) {
+  return {
+    id: String(row.id), name: row.name, email: row.email,
+    coins: Number(row.coins), plan: row.plan, createdAt: row.created_at
+  };
+}
+
+function createMemberToken(member) {
+  if (!JWT_SECRET || JWT_SECRET.length < 32) throw new Error("JWT_SECRET doit contenir au moins 32 caractères.");
+  return jwt.sign({ sub: String(member.id) }, JWT_SECRET, { expiresIn: "30d" });
+}
+
+async function requireMember(req, res, next) {
+  try {
+    if (!databaseReady || !pool) return res.status(503).json({ error: "La base de données n'est pas encore prête." });
+    if (!JWT_SECRET || JWT_SECRET.length < 32) return res.status(503).json({ error: "La variable JWT_SECRET doit être configurée sur Render." });
+    const header = String(req.headers.authorization || "");
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    if (!token) return res.status(401).json({ error: "Veuillez vous connecter." });
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const result = await pool.query("SELECT id, name, email, coins, plan, created_at FROM members WHERE id = $1", [decoded.sub]);
+    if (!result.rows[0]) return res.status(401).json({ error: "Compte introuvable." });
+    req.member = result.rows[0];
+    next();
+  } catch (err) {
+    if (err.name === "JsonWebTokenError" || err.name === "TokenExpiredError") return res.status(401).json({ error: "Session expirée. Veuillez vous reconnecter." });
+    console.error("Erreur authentification :", err.message);
+    return res.status(500).json({ error: "Erreur lors de la vérification du compte." });
+  }
+}
+
+app.post("/api/auth/register", async (req, res) => {
+  try {
+    if (!databaseReady || !pool) return res.status(503).json({ error: "La base de données n'est pas prête." });
+    if (!JWT_SECRET || JWT_SECRET.length < 32) return res.status(503).json({ error: "Configuration de sécurité incomplète sur le serveur." });
+    const name = String(req.body.name || "").trim();
+    const email = String(req.body.email || "").trim().toLowerCase();
+    const password = String(req.body.password || "");
+    if (name.length < 2 || name.length > 100) return res.status(400).json({ error: "Le nom doit contenir entre 2 et 100 caractères." });
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return res.status(400).json({ error: "Adresse e-mail invalide." });
+    if (password.length < 8 || password.length > 72) return res.status(400).json({ error: "Le mot de passe doit contenir au moins 8 caractères." });
+    const passwordHash = await bcrypt.hash(password, 12);
+    const result = await pool.query(
+      `INSERT INTO members (name, email, password_hash, coins, plan) VALUES ($1, $2, $3, 250, 'Discovery') RETURNING id, name, email, coins, plan, created_at`,
+      [name, email, passwordHash]
+    );
+    const member = result.rows[0];
+    await pool.query("INSERT INTO member_transactions (member_id, description, amount, status) VALUES ($1, $2, $3, $4)", [member.id, "Bonus de bienvenue MOVIES IA", 250, "Validé"]);
+    return res.status(201).json({ token: createMemberToken(member), member: publicMember(member) });
+  } catch (err) {
+    if (err.code === "23505") return res.status(409).json({ error: "Cette adresse e-mail possède déjà un compte." });
+    console.error("Erreur inscription :", err.message);
+    return res.status(500).json({ error: "Impossible de créer le compte pour le moment." });
+  }
+});
+
+app.post("/api/auth/login", async (req, res) => {
+  try {
+    if (!databaseReady || !pool) return res.status(503).json({ error: "La base de données n'est pas prête." });
+    if (!JWT_SECRET || JWT_SECRET.length < 32) return res.status(503).json({ error: "Configuration de sécurité incomplète sur le serveur." });
+    const email = String(req.body.email || "").trim().toLowerCase();
+    const password = String(req.body.password || "");
+    const result = await pool.query("SELECT id, name, email, password_hash, coins, plan, created_at FROM members WHERE email = $1", [email]);
+    const member = result.rows[0];
+    if (!member || !(await bcrypt.compare(password, member.password_hash))) return res.status(401).json({ error: "Adresse e-mail ou mot de passe incorrect." });
+    return res.json({ token: createMemberToken(member), member: publicMember(member) });
+  } catch (err) {
+    console.error("Erreur connexion :", err.message);
+    return res.status(500).json({ error: "Impossible de se connecter pour le moment." });
+  }
+});
+
+app.get("/api/auth/me", requireMember, async (req, res) => {
+  const tx = await pool.query("SELECT description, amount, status, created_at FROM member_transactions WHERE member_id = $1 ORDER BY created_at DESC LIMIT 50", [req.member.id]);
+  res.json({ member: publicMember(req.member), transactions: tx.rows });
+});
+
+// Lecture seule : les crédits seront modifiés uniquement après validation serveur Moneroo.
+app.get("/api/account/wallet", requireMember, async (req, res) => {
+  const tx = await pool.query("SELECT description, amount, status, created_at FROM member_transactions WHERE member_id = $1 ORDER BY created_at DESC LIMIT 50", [req.member.id]);
+  res.json({ coins: Number(req.member.coins), plan: req.member.plan, transactions: tx.rows });
+});
 
 const BUNNY_STORAGE_ZONE = process.env.BUNNY_STORAGE_ZONE;
 const BUNNY_CDN_BASE_URL = (process.env.BUNNY_CDN_BASE_URL || "").replace(/\/+$/, "");
@@ -121,7 +250,9 @@ app.get("/api/health", (req, res) => {
   res.json({
     ok: true,
     service: "movies-ia-backend",
-    bunnyConfigured
+    bunnyConfigured,
+    databaseConfigured: Boolean(pool),
+    databaseReady
   });
 });
 
@@ -296,86 +427,281 @@ app.delete("/api/shorts/:id", (req, res) => {
   res.json({ ok: true, deleted: before - data.shorts.length });
 });
 
-// Initialiser un paiement
-app.post("/api/payments/init", (req, res) => {
-  const amount = Number(req.body.amount) || 0;
+// -------------------- MONEROO PAYMENTS --------------------
 
-  if (amount <= 0) {
-    return res.status(400).json({ error: "Montant invalide" });
+const MONEROO_API_BASE = "https://api.moneroo.io";
+const MONEROO_SECRET_KEY = process.env.MONEROO_SECRET_KEY;
+const MONEROO_WEBHOOK_SECRET = process.env.MONEROO_WEBHOOK_SECRET;
+const MONEROO_RETURN_URL = process.env.MONEROO_RETURN_URL;
+const MONEROO_CURRENCY = (process.env.MONEROO_CURRENCY || "XAF").toUpperCase();
+
+async function monerooRequest(endpoint, options = {}) {
+  if (!MONEROO_SECRET_KEY) {
+    throw new Error("MONEROO_SECRET_KEY manquante dans les variables Render.");
   }
 
-  const reference = String(req.body.reference || `MIA-${Date.now()}`);
-  const payments = readPayments();
-
-  payments[reference] = {
-    reference,
-    kind: req.body.kind || "coins",
-    plan: req.body.plan || null,
-    coinsAmount: Number(req.body.coinsAmount) || 0,
-    bonusCoins: Number(req.body.bonusCoins) || 0,
-    amount,
-    currency: req.body.currency || "XAF",
-    countryCode: req.body.countryCode || "+241",
-    paymentMethod: req.body.paymentMethod || "card",
-    paymentLabel: req.body.paymentLabel || "Carte Bancaire",
-    phone: req.body.phone || null,
-    email: req.body.email || "",
-    status: "pending",
-    createdAt: new Date().toISOString()
-  };
-
-  writePayments(payments);
-
-  res.status(201).json({
-    reference,
-    status: "pending",
-    message: "Transaction initialisée. En attente de confirmation opérateur/webhook."
+  const response = await fetch(`${MONEROO_API_BASE}${endpoint}`, {
+    ...options,
+    headers: {
+      "Authorization": `Bearer ${MONEROO_SECRET_KEY}`,
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      ...(options.headers || {})
+    }
   });
+
+  const raw = await response.text();
+  let result = {};
+  try {
+    result = raw ? JSON.parse(raw) : {};
+  } catch (_) {
+    throw new Error(`Réponse Moneroo illisible (HTTP ${response.status}).`);
+  }
+
+  if (!response.ok || result.success === false) {
+    const detail = result.message || result.error || `HTTP ${response.status}`;
+    throw new Error(`Moneroo : ${detail}`);
+  }
+
+  return result;
+}
+
+function getCurrencyCode(paymentData) {
+  const currency = paymentData && paymentData.currency;
+  if (typeof currency === "string") return currency.toUpperCase();
+  if (currency && typeof currency.code === "string") return currency.code.toUpperCase();
+  return "";
+}
+
+function findLocalPaymentByMonerooId(payments, monerooId) {
+  return Object.values(payments).find(
+    (payment) => String(payment.monerooPaymentId || "") === String(monerooId)
+  );
+}
+
+async function verifyMonerooPayment(monerooPaymentId) {
+  const result = await monerooRequest(
+    `/v1/payments/${encodeURIComponent(monerooPaymentId)}/verify`,
+    { method: "GET" }
+  );
+  return result.data || {};
+}
+
+function markPaymentFromVerifiedData(payment, verified) {
+  const verifiedStatus = String(verified.status || "").toLowerCase();
+  const verifiedCurrency = getCurrencyCode(verified);
+  const verifiedAmount = Number(verified.amount);
+
+  // Do not mark a transaction as paid unless amount and currency match.
+  if (verifiedStatus === "success") {
+    if (verifiedCurrency !== String(payment.currency).toUpperCase()) {
+      throw new Error("La devise confirmée par Moneroo ne correspond pas à la commande.");
+    }
+    if (!Number.isFinite(verifiedAmount) || verifiedAmount < Number(payment.amount)) {
+      throw new Error("Le montant confirmé par Moneroo est inférieur au montant attendu.");
+    }
+    payment.status = "paid";
+  } else if (["failed", "cancelled", "canceled"].includes(verifiedStatus)) {
+    payment.status = verifiedStatus === "failed" ? "failed" : "cancelled";
+  } else {
+    payment.status = "pending";
+  }
+
+  payment.monerooStatus = verifiedStatus || "unknown";
+  payment.updatedAt = new Date().toISOString();
+}
+
+// Initialiser un vrai paiement Moneroo et renvoyer l'URL de paiement au site.
+app.post("/api/payments/init", async (req, res) => {
+  try {
+    const amount = Number(req.body.amount);
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+      return res.status(400).json({ error: "Le montant doit être un nombre entier positif." });
+    }
+
+    if (!MONEROO_RETURN_URL) {
+      return res.status(503).json({
+        error: "MONEROO_RETURN_URL manque dans les variables d'environnement Render."
+      });
+    }
+
+    const email = String(req.body.email || req.body.customer?.email || "").trim();
+    if (!email) {
+      return res.status(400).json({ error: "L'adresse e-mail du client est obligatoire." });
+    }
+
+    const firstName = String(
+      req.body.first_name || req.body.firstName || req.body.customer?.first_name || "Client"
+    ).trim();
+    const lastName = String(
+      req.body.last_name || req.body.lastName || req.body.customer?.last_name || "MOVIES IA"
+    ).trim();
+
+    const reference = String(req.body.reference || `MIA-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`);
+    const payments = readPayments();
+
+    if (payments[reference]) {
+      return res.status(409).json({ error: "Cette référence de paiement existe déjà." });
+    }
+
+    const kind = String(req.body.kind || "coins");
+    const plan = req.body.plan ? String(req.body.plan) : null;
+    const coinsAmount = Number(req.body.coinsAmount) || 0;
+    const bonusCoins = Number(req.body.bonusCoins) || 0;
+    const description = String(
+      req.body.description ||
+      (kind === "subscription" ? `Abonnement MOVIES IA ${plan || ""}` : `Achat de Coins MOVIES IA`)
+    ).slice(0, 250);
+
+    const payload = {
+      amount,
+      currency: MONEROO_CURRENCY,
+      description,
+      customer: {
+        email,
+        first_name: firstName,
+        last_name: lastName
+      },
+      return_url: MONEROO_RETURN_URL,
+      metadata: {
+        order_reference: reference,
+        kind,
+        plan: plan || "",
+        coins_amount: String(coinsAmount),
+        bonus_coins: String(bonusCoins)
+      }
+      // Do not restrict "methods" here: Moneroo will show the payment
+      // methods enabled for this app/account. Configure Gabon methods in Moneroo.
+    };
+
+    const result = await monerooRequest("/v1/payments/initialize", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+
+    const monerooData = result.data || {};
+    const checkoutUrl = monerooData.checkout_url || monerooData.link;
+    const monerooPaymentId = monerooData.id;
+
+    if (!checkoutUrl || !monerooPaymentId) {
+      console.error("Réponse Moneroo sans lien ou identifiant de paiement.");
+      return res.status(502).json({ error: "Moneroo n'a pas retourné de lien de paiement valide." });
+    }
+
+    payments[reference] = {
+      reference,
+      kind,
+      plan,
+      coinsAmount,
+      bonusCoins,
+      amount,
+      currency: MONEROO_CURRENCY,
+      paymentMethod: String(req.body.paymentMethod || "moneroo"),
+      paymentLabel: "Moneroo",
+      phone: req.body.phone ? String(req.body.phone) : null,
+      email,
+      status: "pending",
+      provider: "moneroo",
+      monerooPaymentId: String(monerooPaymentId),
+      checkoutUrl,
+      createdAt: new Date().toISOString()
+    };
+
+    writePayments(payments);
+
+    return res.status(201).json({
+      reference,
+      paymentId: String(monerooPaymentId),
+      checkoutUrl,
+      status: "pending",
+      message: "Paiement Moneroo créé. Redirigez le client vers checkoutUrl."
+    });
+  } catch (err) {
+    console.error("Erreur initialisation Moneroo:", err.message);
+    return res.status(502).json({ error: err.message || "Impossible d'initialiser le paiement Moneroo." });
+  }
 });
 
-// Vérifier le statut d'un paiement
-app.get("/api/payments/status/:reference", (req, res) => {
-  const ref = req.params.reference;
-  const payments = readPayments();
-  const tx = payments[ref];
+// Vérifier le statut côté serveur en interrogeant directement Moneroo.
+app.get("/api/payments/status/:reference", async (req, res) => {
+  try {
+    const reference = String(req.params.reference);
+    const payments = readPayments();
+    const payment = payments[reference];
 
-  if (!tx) {
-    return res.status(404).json({ error: "Transaction introuvable" });
+    if (!payment) {
+      return res.status(404).json({ error: "Transaction introuvable." });
+    }
+
+    if (payment.provider === "moneroo" && payment.monerooPaymentId && payment.status === "pending") {
+      const verified = await verifyMonerooPayment(payment.monerooPaymentId);
+      markPaymentFromVerifiedData(payment, verified);
+      writePayments(payments);
+    }
+
+    return res.json({
+      reference: payment.reference,
+      status: payment.status,
+      checkoutUrl: payment.checkoutUrl || null
+    });
+  } catch (err) {
+    console.error("Erreur vérification paiement:", err.message);
+    return res.status(502).json({ error: "Impossible de vérifier le paiement auprès de Moneroo." });
   }
-
-  res.json({
-    reference: tx.reference,
-    status: tx.status
-  });
 });
 
-// Confirmation opérateur par webhook
-app.post("/api/payments/webhook", (req, res) => {
-  const secret = process.env.WEBHOOK_SECRET;
+// Webhook Moneroo : signature HMAC-SHA256 + vérification auprès de l'API.
+app.post("/api/payments/webhook", async (req, res) => {
+  try {
+    if (!MONEROO_WEBHOOK_SECRET) {
+      return res.status(503).json({ error: "MONEROO_WEBHOOK_SECRET n'est pas configuré." });
+    }
 
-  if (secret && req.headers["x-webhook-secret"] !== secret) {
-    return res.status(401).json({ error: "Signature invalide" });
+    const signature = String(req.headers["x-moneroo-signature"] || "");
+    const rawBody = req.rawBody;
+
+    if (!signature || !rawBody) {
+      return res.status(403).json({ error: "Signature ou corps du webhook manquant." });
+    }
+
+    const expectedSignature = crypto
+      .createHmac("sha256", MONEROO_WEBHOOK_SECRET)
+      .update(rawBody)
+      .digest("hex");
+
+    const received = Buffer.from(signature, "utf8");
+    const expected = Buffer.from(expectedSignature, "utf8");
+
+    if (received.length !== expected.length || !crypto.timingSafeEqual(received, expected)) {
+      return res.status(403).json({ error: "Signature Moneroo invalide." });
+    }
+
+    const event = String(req.body.event || "").toLowerCase();
+    const monerooPaymentId = String(req.body.data?.id || "");
+
+    if (!monerooPaymentId || !event.startsWith("payment.")) {
+      return res.status(200).json({ ok: true, ignored: true });
+    }
+
+    const payments = readPayments();
+    const payment = findLocalPaymentByMonerooId(payments, monerooPaymentId);
+
+    if (!payment) {
+      // Acknowledge unrelated transactions so Moneroo does not retry forever.
+      return res.status(200).json({ ok: true, ignored: true });
+    }
+
+    // Never trust the webhook status alone. Re-query Moneroo's verification API.
+    const verified = await verifyMonerooPayment(monerooPaymentId);
+    markPaymentFromVerifiedData(payment, verified);
+    payment.lastWebhookEvent = event;
+    writePayments(payments);
+
+    return res.status(200).json({ ok: true });
+  } catch (err) {
+    console.error("Erreur webhook Moneroo:", err.message);
+    return res.status(500).json({ error: "Erreur lors du traitement du webhook." });
   }
-
-  const reference = String(req.body.reference || "");
-  const status = String(req.body.status || "").toLowerCase();
-
-  if (!reference || !["paid", "failed", "cancelled"].includes(status)) {
-    return res.status(400).json({ error: "Paramètres webhook invalides" });
-  }
-
-  const payments = readPayments();
-
-  if (!payments[reference]) {
-    return res.status(404).json({ error: "Transaction introuvable" });
-  }
-
-  payments[reference].status = status;
-  payments[reference].updatedAt = new Date().toISOString();
-
-  writePayments(payments);
-
-  res.json({ ok: true, reference, status });
 });
 
 app.use((err, req, res, next) => {
@@ -384,5 +710,9 @@ app.use((err, req, res, next) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`MOVIES IA API en ligne sur http://localhost:${PORT}`);
+  console.log(`MOVIES IA API en ligne sur le port ${PORT}`);
+  initializeDatabase().catch((err) => {
+    databaseReady = false;
+    console.error("Échec initialisation PostgreSQL :", err.message);
+  });
 });
